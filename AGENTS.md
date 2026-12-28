@@ -175,7 +175,16 @@ bundle. A count stays a separate arg (`-e3` is left intact and stays "unknown"; 
   section letters to run a subset, e.g. `bash suite.sh B U V`). It shims the binary onto `PATH`,
   runs each section in its own `mktemp -d` repo, prints `TOTAL: N passed, M failed`, and exits
   non-zero on any failure. Add a check to the matching `sec_X()` when you change behavior.
-  `.github/workflows/ci.yml` runs it on Linux + Windows for every push/PR.
+- **`-p` / `--parallel`** (combines with section letters) runs every section at once, so it takes
+  as long as the slowest one, which it names. If one section dominates, split it into `sec_X_1`,
+  `sec_X_2`... at a fresh-repo boundary, each with its own `sect "X. title"` (parallel mode
+  numbers it "X 2/4"; sequential shows only the first).
+- **Which run, when** (developing on Windows; on Linux just use `-p`):
+  1. After every change: the full suite in WSL, `wsl -e bash suite.sh -p` (a few seconds).
+  2. While working on something: the sections it touches in Git-Bash, `bash suite.sh -p B W`.
+  3. Before calling a change done: the full suite in Git-Bash, `bash suite.sh -p` (about 50s).
+     Don't skip it: locked files, path forms and case-insensitive names only break there, and
+     `.github/workflows/ci.yml` is Linux only (sequential, every push to main and every PR).
 - No build step. To exercise by hand: copy the script to the seven `git-*` names in a
   temp dir on `PATH`, then drive it in throwaway repos (`git init` in a
   `mktemp -d`). The umbrella `git-undo-redo <cmd>` form also works for dev.

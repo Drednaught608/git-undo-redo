@@ -357,14 +357,15 @@ The "nothing is ever lost" promise is load-bearing, so it's proven, not just ass
 self-contained regression suite exercises the ugly cross-product - dirty vs. clean trees,
 detached `HEAD`, amend/reset/merge, resume-point primes, parked-worktree versions, multiple
 `git worktree`s, `--reset` rebuilds, the `all` jumps, and more - and runs in
-[CI](.github/workflows/ci.yml) on Linux and Windows on every push and PR.
+[CI](.github/workflows/ci.yml) on Linux on every push and PR.
 
 **Want to verify it yourself?** From a clone, just run the suite (needs `bash` and `git` -
 nothing else to install):
 
 ```bash
 bash suite.sh            # run everything; prints "TOTAL: N passed, 0 failed", exits non-zero on any failure
-bash suite.sh B U V      # run only some sections
+bash suite.sh -p         # same, with every section at once (much faster, especially on Windows)
+bash suite.sh B U V      # run only some sections (combines with -p)
 bash suite.sh --list     # list the sections
 ```
 

@@ -3,6 +3,7 @@
 #
 # Run ALL sections:        bash suite.sh
 # Run specific sections:   bash suite.sh B U V      (case-insensitive: 'b u v' works too)
+# In parallel:             bash suite.sh -p [SECTION...]   (all at once: as slow as the slowest section)
 # List sections:           bash suite.sh --list
 # Every section is self-contained (each starts from a fresh repo), so any subset runs alone.
 # Exits non-zero if any check fails (so CI catches regressions). Needs bash 4+, git, and GNU
@@ -11,11 +12,28 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$HERE/git-undo-redo"                          # the tool, resolved relative to this script
 [ -f "$SRC" ] || { echo "ERROR: tool not found at $SRC" >&2; exit 2; }
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+# Everything the run creates goes in one temp dir, removed on exit (Ctrl+C included). Retried
+# briefly: on Windows a git process that is still finishing keeps its directory undeletable.
+ROOT=$(mktemp -d) || exit 2; export TMPDIR="$ROOT"
+cleanup(){ local i; cd /; for i in 1 2 3 4 5 6 7 8 9 10; do rm -rf "$ROOT" 2>/dev/null; [ -e "$ROOT" ] || return; sleep 0.5; done; }
+trap cleanup EXIT
 BIN=$(mktemp -d); for x in git-undo git-redo git-take git-goto git-undo-redo git-back git-forward; do cp "$SRC" "$BIN/$x"; chmod +x "$BIN/$x"; done
 export PATH="$BIN:$PATH"
 
 P=0; F=0; SECT=""
-sect(){ SECT="$1"; echo; echo "### $1"; }
+# How many parts section $1 is split into (0 = not split) -> NPARTS. See run_sec.
+nparts(){ NPARTS=0; while declare -F "sec_$1_$((NPARTS+1))" >/dev/null; do NPARTS=$((NPARTS+1)); done; }
+# Print a heading. In parallel mode the parts of a split section are separate tasks, so
+# "B. title" in sec_B_2 becomes "B 2/4. title"; run in sequence they are just section B, so
+# only the first part's heading shows.
+sect(){
+    local n=""
+    case "${FUNCNAME[1]}" in sec_?_*) n="${FUNCNAME[1]##*_}" ;; esac
+    [ "$PAR" -eq 0 ] && [ "${n:-1}" -gt 1 ] && return
+    SECT="$1"
+    [ "$PAR" -eq 1 ] && [ -n "$n" ] && { nparts "${1%%.*}"; SECT="${1%%.*} $n/$NPARTS.${1#*.}"; }
+    echo; echo "### $SECT"
+}
 chk(){ if [ "$1" = "$2" ]; then P=$((P+1)); else F=$((F+1)); echo "  FAIL [$SECT] $3: got [$1] want [$2]"; fi; }
 chkrc(){ # run "$1"=cmd (eval), expect rc $2
   eval "$1" >/dev/null 2>&1; local rc=$?; if [ "$rc" = "$2" ]; then P=$((P+1)); else F=$((F+1)); echo "  FAIL [$SECT] $3: rc got [$rc] want [$2]"; fi; }
@@ -59,7 +77,8 @@ git redo -e >/dev/null 2>&1                                           # up one f
 case "$(git undo -e 9 2>&1)" in *"git back"*) F=$((F+1)); echo "  FAIL [A] toomany-no-crossaxis-hint";; *) P=$((P+1));; esac
 }
 
-sec_B(){
+sec_B(){ sec_B_1; sec_B_2; sec_B_3; sec_B_4; }
+sec_B_1(){
 sect "B. edit log records amend/reset/merge"
 nr; cm A a; cm B ab
 git commit -q --amend -m "B2" >/dev/null 2>&1            # amend
@@ -94,6 +113,9 @@ case "$crow" in *"$Asha"*) F=$((F+1)); echo "  FAIL [B] cold-seed-amend-no-spuri
 # plain amend (no undo) primes nothing
 nr; cm A a; cm B ab; git commit -q --amend -m B2
 chk "$(git undo -l -e 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -cE '↻ [a-z]')" "0" "plain-amend-no-prime"
+}
+sec_B_2(){
+sect "B. resume points never stack"
 # INVARIANT: identical resume points never stack adjacent (a prime is always followed by
 # its edit). Hammer 4x undo-amend at the same point -> several ↻B primes, but none adjacent;
 # holds for the live log AND a cold re-seed.
@@ -102,6 +124,9 @@ for i in 1 2 3 4; do git undo -e >/dev/null 2>&1; printf "v$i" >> f; git add f; 
 chk "$(adup)" "0" "no-adjacent-dup-primes-live"
 git undo --reset >/dev/null 2>&1
 chk "$(adup)" "0" "no-adjacent-dup-primes-cold"
+}
+sec_B_3(){
+sect "B. rebase, squash and drop"
 # REBASE (a claimed edit kind, previously untested). A rebase is recorded as a run of 'rebase'
 # entries with the ORIGINALS preserved below, so undo walks back to the pre-rebase tip and redo
 # returns - nothing is lost, both directions work. Proven for plain / --onto / squash / drop.
@@ -134,6 +159,9 @@ GIT_SEQUENCE_EDITOR="sed -i '1s/^pick/drop/'" GIT_EDITOR=true git rebase -qi HEA
 chk "$([ -f b.txt ] && echo y || echo n)" "n" "drop-removed-the-commit"
 chk "$(undo_to "$ORIG")" "yes" "drop-undo-recovers-dropped-commit"
 chk "$([ -f b.txt ] && echo y || echo n)" "y" "drop-undo-restores-dropped-file"
+}
+sec_B_4(){
+sect "B. moves made between two runs"
 # Moves made BETWEEN two runs of the tool are each their own step. (Sampling only the final
 # tip collapsed them all into one, so a single undo could jump back dozens of commits.)
 nr; cm A a; cm B ab; git undo -s >/dev/null 2>&1       # log synced at B
@@ -628,7 +656,8 @@ build_wip3(){ nr; cm A a; cm B ab; git switch -qc other >/dev/null 2>&1; cm O ab
 wtl(){ tr '\t\n' '|,' < .git/git-undo-redo/wip/*@main/timeline; }   # timeline, tabs->| lines->,
 wcur(){ cat .git/git-undo-redo/wip/*@main/cursor 2>/dev/null; }
 
-sec_W(){
+sec_W(){ sec_W_1; sec_W_2; sec_W_3; sec_W_4; sec_W_5; sec_W_6; }
+sec_W_1(){
 sect "W. worktree cursor persistence & resume-point primes"
 # PART 1: step back, leave with NO change -> stays at that undo point on return
 build_wip3
@@ -659,6 +688,9 @@ build_wip3
 printf 'V4' > f; git goto other >/dev/null 2>&1
 chk "$(grep -c '' .git/git-undo-redo/wip/*@main/timeline)" "4" "w-tail-change-no-prime"
 case "$(wtl)" in *prime*) F=$((F+1)); echo "  FAIL [W] w-tail-change-prime-free";; *) P=$((P+1));; esac
+}
+sec_W_2(){
+sect "W. resume-point rows & commit-level undo/redo"
 # the resume point renders as a ↻ row in the worktree log, real versions keep contiguous v1..vN
 build_wip3; git undo -w >/dev/null 2>&1; printf 'X' > f
 git goto other >/dev/null 2>&1; git goto main >/dev/null 2>&1
@@ -671,6 +703,9 @@ build_wip3; git undo -w >/dev/null 2>&1                       # at V2 (cursor 1)
 git undo -e >/dev/null 2>&1                                   # commit-level undo to A
 git redo -e >/dev/null 2>&1                                   # back to B
 chk "$(cat f)" "V2" "w-commit-undo-redo-honors-cursor"
+}
+sec_W_3(){
+sect "W. live edits after stepping back"
 # FULL SYMMETRY: 'git undo --worktree' saving a live edit made after stepping back also primes
 build_wip3; git undo -w >/dev/null 2>&1                       # step to V2 (cursor 1, loaded)
 v2sha=$(sed -n '2p' .git/git-undo-redo/wip/*@main/timeline)
@@ -681,6 +716,9 @@ chk "$(sed -n '4p' .git/git-undo-redo/wip/*@main/timeline)" "$v2sha	prime" "w-un
 chk "$(cat f)" "V3" "w-undow-loaded-latest"                  # not-loaded path brings the latest
 git redo -w >/dev/null 2>&1; git redo -w >/dev/null 2>&1     # forward through prime -> the saved edit
 chk "$(cat f)" "EDIT" "w-undow-edit-not-lost"                # the live edit survived as a new version
+}
+sec_W_4(){
+sect "W. resume-point row details"
 # ENRICHED ↻ ROW: shows the source version number + the version's hash + diffstat / clean state
 build_wip3; v2sha=$(sed -n '2p' .git/git-undo-redo/wip/*@main/timeline)   # the dirty version primed below
 git undo -w >/dev/null 2>&1; printf 'X' > f                   # change at V2 (cursor 1)
@@ -699,6 +737,9 @@ git undo -w >/dev/null 2>&1                                                     
 printf 'Z' > f; git goto oth >/dev/null 2>&1; git goto main >/dev/null 2>&1        # change -> prime(clean)+Z
 cl=$(git undo -l -w 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
 case "$cl" in *"↻ v2 clean  clean working tree"*) P=$((P+1));; *) F=$((F+1)); echo "  FAIL [W] w-clean-resume-point-row :: $(printf '%s' "$cl"|grep '↻ v'|tr '\n' '/')";; esac
+}
+sec_W_5(){
+sect "W. restore message names the version"
 # RESTORE MESSAGE names the version: "from V<n>" for a real version, "from ↻ v<src>" for a resume point
 build_wip3                                                   # cursor at V3 (tail)
 rm=$(git goto other >/dev/null 2>&1; git goto main 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
@@ -708,6 +749,9 @@ git goto other >/dev/null 2>&1; git goto main >/dev/null 2>&1   # cursor at X (t
 git undo -w >/dev/null 2>&1                                  # step cursor ONTO the resume point (↻v2), no change
 rp=$(git goto other >/dev/null 2>&1; git goto main 2>&1 | sed 's/\x1b\[[0-9;]*m//g')   # leave + return on the prime
 case "$rp" in *"Restored your parked changes from ↻ v2 "*) P=$((P+1));; *) F=$((F+1)); echo "  FAIL [W] w-restore-names-resume-point :: $rp";; esac
+}
+sec_W_6(){
+sect "W. compact / full views"
 # COMPACT / FULL flags work on the worktree log + picker (hide resume points except the cursor's)
 build_wip3; git undo -w >/dev/null 2>&1; printf 'X' > f       # [V1,V2,V3,↻v2,X]
 git goto other >/dev/null 2>&1; git goto main >/dev/null 2>&1
@@ -836,14 +880,53 @@ git worktree remove --force "$WT2" >/dev/null 2>&1 || rm -rf "$WT2"
 
 # ---- dispatcher --------------------------------------------------------
 ALL="A B C D E F G H I J K L M N O P Q R S T U V W X Y Z"
-case "${1:-}" in
-    --list|-l) echo "Sections: $ALL"; echo "Usage: bash full_suite.sh [SECTION...]  (no args = all)"; exit 0 ;;
-esac
-if [ "$#" -gt 0 ]; then RUN=$(printf '%s\n' "$@" | tr 'a-z' 'A-Z'); else RUN="$ALL"; fi
-echo "Running sections: $(echo $RUN | tr '\n' ' ')"
-for s in $RUN; do
-    if declare -F "sec_$s" >/dev/null; then "sec_$s"; else echo; echo "  ?? no section '$s' (have: $ALL)"; F=$((F+1)); fi
+PAR=0; RUN=""
+for a in "$@"; do
+    case "$a" in
+        --list|-l)     echo "Sections: $ALL"; echo "Usage: bash suite.sh [-p|--parallel] [SECTION...]  (no sections = all)"; exit 0 ;;
+        --parallel|-p) PAR=1 ;;
+        -*)            echo "Unknown option: $a (see --list)" >&2; exit 2 ;;
+        *)             RUN+="$a " ;;
+    esac
 done
+RUN=$(printf '%s' "${RUN:-$ALL}" | tr 'a-z' 'A-Z')
+# A slow section may be split into parts sec_X_1, sec_X_2... (each starting from a fresh repo)
+# so parallel mode can spread it out; sec_X itself runs them all.
+run_sec(){ if declare -F "sec_$1" >/dev/null; then "sec_$1"; else echo; echo "  ?? no section '$1' (have: $ALL)"; F=$((F+1)); fi; }
+
+if [ "$PAR" -eq 0 ]; then
+    echo "Running sections: $RUN"
+    for s in $RUN; do run_sec "$s"; done
+else
+    # Each section gets its own subshell, with its output and counts in files; results print
+    # in section order. A section that dies before writing its counts is a failure. The counts
+    # go to an fd opened up front, since sections reuse names like $i.
+    echo "Running sections in parallel: $RUN"
+    OUT=$(mktemp -d); PIDS=(); i=0; SLOW=0; SLOWEST=""; TIMES=""
+    trap 'kill "${PIDS[@]}" 2>/dev/null; exit 130' INT TERM
+    UNITS=""
+    for s in $RUN; do
+        nparts "$s"; [ "$NPARTS" -eq 0 ] && UNITS+="$s "
+        for (( n=1; n<=NPARTS; n++ )); do UNITS+="${s}_$n "; done
+    done
+    for s in $UNITS; do
+        ( SECONDS=0; SECT="$s"; run_sec "$s"; echo "$P $F $SECONDS" >&3 ) > "$OUT/$i.out" 2>&1 3> "$OUT/$i.n" < /dev/null &
+        PIDS+=("$!"); i=$((i+1))
+    done
+    i=0
+    for s in $UNITS; do
+        case "$s" in *_*) nparts "${s%_*}"; s="${s%_*}-${s#*_}/$NPARTS" ;; esac   # B_2 -> B-2/4
+        wait "${PIDS[$i]}"; cat "$OUT/$i.out"
+        if read -r p f t < "$OUT/$i.n"; then
+            P=$((P+p)); F=$((F+f)); TIMES+="$s:${t}s "; [ "$t" -ge "$SLOW" ] && { SLOW=$t; SLOWEST=$s; }
+        else
+            echo "  FAIL section $s died before finishing"; F=$((F+1))
+        fi
+        i=$((i+1))
+    done
+    trap - INT TERM
+    echo; echo "times: $TIMES"; echo "slowest: $SLOWEST (${SLOW}s)"
+fi
 
 echo
 echo "=================================================="
