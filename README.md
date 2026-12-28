@@ -108,7 +108,7 @@ status - is optional power, summarized here and explained under **Advanced** bel
 | `git forward` / `git forward N` | Re-do a branch switch you stepped back from with `git back` - the navigation counterpart to `git redo`. |
 | `git undo -g` / `--global` | **Advanced.** Undo your single most recent change across **both** your edits and your branch switches, whichever came last - one combined timeline. A step can move you to another branch (the message says where you land). |
 | `git undo N` / `git back N` ... | Do `N` at once (e.g. `git undo 3`). Refuses and reports how many are available if `N` is too many. Use `all` instead of a number (`git undo all`, `git redo all`, `git back all`, `git forward all`) to go as far as that direction allows - to the oldest/newest point. |
-| `git take` | Copy the **nearest edit just above where you are** (the one you stepped past; resets are skipped) into your files **without moving** `HEAD` - the common flow is `git undo` to look back, then `git take` to pull that work in. `git take all` grabs the branch's **latest** edit instead. Lands unstaged by default. Edit-based (reads the current branch's log); needs a clean tree and a branch. |
+| `git take` | Copy the **nearest edit just above where you are** (the one you stepped past; resets are skipped) into your files **without moving** `HEAD` - the common flow is `git undo` to look back, then `git take` to pull that work in. `git take all` grabs the branch's **latest** edit instead. Lands unstaged by default. Edit-based (reads the current branch's log); needs a branch. A dirty tree is parked first (the taken changes land on top; `git undo -w` brings back what you set aside). |
 | `git take N` / `git take all` | `git take N` reaches the commit `N` entries above your current point (so `git take 1` is the closest, `git take 2` further up), counting every entry; `git take all` grabs your latest edit. Applies that commit's full tree wholesale. Refuses, changing nothing, if there are fewer than `N` above you. |
 | `git goto <branch>` | `git switch` that handles your uncommitted work for you instead of refusing. Parks your dirty **tracked** files (staged **and** unstaged) against the commit you leave - they leave the working tree - switches, then restores whatever you'd parked against the commit you land on, no manual stash/pop. Your work waits where you left it (not on the new branch); per-commit, so changes left against different commits each come back where you left them. Untracked files travel with the switch as usual; your `git stash` stack is never touched. All `git switch` options pass through. |
 | `git undo --status` / `-s` | Show the current `HEAD` and how many undo / redo steps remain, for the current branch's edits (default) or across everything (`-g`). Read-only; `git redo --status` shows the same. (`git back --status` for branch navigation.) |
@@ -196,8 +196,11 @@ and `git config undoredo.take` (`unstaged` | `staged`) sets the default. `git ta
 the commit `N` entries above your current point, counting every entry (so `git take 1` is the
 closest one above you, `git take 2` further up) and applies its files *wholesale* (the full snapshot - so only files that
 actually differ from where you are show up, you get that commit's version of each rather
-than any in-between one, and deletions are handled). It needs a clean tree and a branch,
-and refuses, changing nothing, if there's nothing above you (or fewer than `N` commits).
+than any in-between one, and deletions are handled). It needs a branch, and refuses,
+changing nothing, if there's nothing above you (or fewer than `N` commits). If your tree
+is dirty, `git take` parks that work first (against the commit you're on) and lands the
+taken changes on top as the newest parked version - `git undo -w` brings back what you set
+aside, `git redo -w` returns to the taken tree.
 
 ## Advanced: branch navigation, and the combined view
 

@@ -43,9 +43,9 @@ so work is never lost.
 The same park/restore engine backs **undo/redo and the picker** (`_ou_wip_before` before
 a move, `_ou_wip_after` after): they no longer refuse on a dirty tree - the work is parked
 against the commit you leave and restored against wherever HEAD lands (destination on
-success, origin on a failed/cancelled move, so nothing strands). `_ou_require_clean` is no
-longer the gate for undo/redo - parking is - and survives only as `git take`'s check and
-the implicit "can't park -> refuse" fallback. Park happens AFTER the boundary/too-many
+success, origin on a failed/cancelled move, so nothing strands). Parking is the gate for
+undo/redo now (`_ou_require_clean` is gone - `git take` also parks a dirty tree rather than
+refusing). Park happens AFTER the boundary/too-many
 checks (never on a no-op), and once per command (a multi-step `-g` walk parks/restores
 once, not per step). **Observable safety:** when a move parks REAL dirty work, `_ou_wip_before`
 records the file count in `_OU_PARKED`, and each mover then prints `_ou_parked_note` - "↜ Set
@@ -154,9 +154,16 @@ cursor (start at `LCUR+1`, skip resets UP - "undo, then take" grabs the edit you
 past); `git take all` = the branch's **latest** edit (top of its log, skipping a trailing
 reset - the old bare-take behavior); `git take N` = the entry N above current, counting every
 entry (`take 1` = closest, resets included). Lands **unstaged** by default (`_ou_take_apply`,
-`git restore [--staged] --worktree`); `-u`/`-s` or `undoredo.take` choose. Clean tree +
-non-detached HEAD. (The old `git undo --staged`/`-s` post-step was **removed**; "keep the
-changes" is now `git undo` then `git take`.)
+`git restore [--staged] --worktree`); `-u`/`-s` or `undoredo.take` choose. Requires a
+non-detached HEAD. **A dirty tree is no longer refused - it's parked.** After the target
+is validated (so a refused take never disturbs the tree), a dirty worktree runs
+`_ou_wip_before` (snapshot D, gc-protect, reset clean, set `_OU_PARKED`) and remembers the
+bucket via `_ou_wip_setid parked_base`; then `_ou_take_apply` lands the taken tree T, and
+`_ou_wip_park "$parked_base" <T-snapshot>` stamps T as the new tail (cursor -> T, so the
+worktree matches the cursor = "loaded"). Each take then prints `_ou_parked_note "git undo
+-w"` - so `git undo -w` steps back to D and `git redo -w` returns to T. A clean take is
+unchanged (no wip entry, no note). (The old `git undo --staged`/`-s` post-step was
+**removed**; "keep the changes" is now `git undo` then `git take`.)
 
 Every dispatcher first runs `"$@"` through `_ou_unbundle` (mapfile, `set -u`-guarded),
 which splits a single-dash, all-letters token like `-en` into `-e -n` - so short flags
@@ -185,8 +192,12 @@ bundle. A count stays a separate arg (`-e3` is left intact and stays "unknown"; 
   watermark), don't seed an edit log from a branch's own reflog (use HEAD's, so it
   survives a delete+recreate), and don't let a per-axis sync trust a stored cursor that
   no longer matches HEAD (each must self-heal). Label any HEAD/branch move the tool makes
-  with `GIT_REFLOG_ACTION` (resets AND checkouts) so the seed strips it; stamp any new
-  timeline entry with its reflog event time so the global merge can order it.
+  with `GIT_REFLOG_ACTION` (resets AND checkouts) so the seed strips it - checkouts go
+  through `_ou_checkout`, which keeps git's `checkout: moving from A to B` text and adds a
+  ` (git-undo)` tag, because `git switch -` reads that prefix; stamp any new
+  timeline entry with its reflog event time so the global merge can order it. Never split
+  a timeline line with `IFS=$'\t' read a b c`: tab is IFS whitespace, so an empty middle
+  field (a detached nav entry's ref) collapses and shifts the rest left.
 - **The global cursor is only valid inside a LIVE walk - guard it with the throughline
   length, not just sha/ref.** A position (sha, ref) repeats in the throughline (a branch
   revisited at the same commit), so "stored index still matches HEAD's sha/ref" is NOT
@@ -209,8 +220,11 @@ bundle. A count stays a separate arg (`-e3` is left intact and stays "unknown"; 
   never from the topology of unmarked history (which invented phantom primes before
   merges); keep them symmetric. Nav sync re-reads new checkouts from the reflog (count
   watermark, so a net-zero round-trip is caught) and re-anchors its cursor to HEAD; edit
-  sync samples its branch tip, stitches new commits via `rev-list`, and re-anchors to the
-  tip (or the merge-base fork point when a new commit forked off a global-moved state).
+  sync replays unread branch-reflog entries the same way (`_ou_local_replay`, watermark
+  `local/<branch>/seen` = count + newest sha), one step per move - don't go back to
+  sampling only the final tip, which collapsed everything since the last run into one undo.
+  Only if the reflog can't account for the tip does it stitch via `rev-list` and re-anchor
+  to the tip (or the merge-base fork point when a new commit forked off a global-moved state).
 - **Edit sync absorbs only OUR moves; a user's `git reset --hard <ancestor>` is RECORDED.**
   The self-heal reposition fires only when the branch reflog top is one of our hops
   (`git-undo`/`git-redo`/`git-recover`) or is gone (durable global walk); a user's reset

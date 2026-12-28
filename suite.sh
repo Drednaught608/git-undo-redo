@@ -134,6 +134,35 @@ GIT_SEQUENCE_EDITOR="sed -i '1s/^pick/drop/'" GIT_EDITOR=true git rebase -qi HEA
 chk "$([ -f b.txt ] && echo y || echo n)" "n" "drop-removed-the-commit"
 chk "$(undo_to "$ORIG")" "yes" "drop-undo-recovers-dropped-commit"
 chk "$([ -f b.txt ] && echo y || echo n)" "y" "drop-undo-restores-dropped-file"
+# Moves made BETWEEN two runs of the tool are each their own step. (Sampling only the final
+# tip collapsed them all into one, so a single undo could jump back dozens of commits.)
+nr; cm A a; cm B ab; git undo -s >/dev/null 2>&1       # log synced at B
+printf x > f; git commit -qa --amend -m B2; cm C c; cm D d; cm E e
+git undo >/dev/null 2>&1; chk "$(sub)" D "unsynced-amend-then-commits-undo-one"
+git undo 3 >/dev/null 2>&1; chk "$(sub)" B "unsynced-amend-still-undoable"
+nr; cm A a; cm B ab; git undo -s >/dev/null 2>&1
+git switch -qc feat; echo z > z; git add z; git commit -qm F; git switch -q main
+cm C c; cm D d; git merge -q feat -m M >/dev/null 2>&1
+git undo >/dev/null 2>&1; chk "$(sub)" D "unsynced-commits-then-merge-undo-one"
+nr; cm A a; cm B ab; cm C abc; git undo >/dev/null 2>&1; git reset -q --hard HEAD~1   # undone to B, then reset to A
+cm D d; cm E e
+git undo >/dev/null 2>&1; chk "$(sub)" D "unsynced-after-undo-undo-one"
+# ...including a net-zero round trip: reset --hard back to exactly where we last looked
+nr; cm A a; cm B ab; git undo -s >/dev/null 2>&1; cm C abc; cm D abcd; git reset -q --hard HEAD~2
+git undo >/dev/null 2>&1; chk "$(sub)" D "unsynced-reset-to-synced-tip-rescued"
+# our own hops are never replayed as edits, even where a sha recurs in the log (A, B, reset->A, C)
+nr; cm A a; cm B ab; git reset -q --hard HEAD~1; cm C ac
+git undo 2 >/dev/null 2>&1; git undo >/dev/null 2>&1; git redo >/dev/null 2>&1
+chk "$(sub)" B "recurring-sha-keeps-position"
+# a log written before the watermark existed still replays from where its cursor is
+nr; cm A a; cm B ab; git undo -s >/dev/null 2>&1; rm -f .git/git-undo-redo/local/main/seen
+printf x > f; git commit -qa --amend -m B2; cm C c; cm D d
+git undo >/dev/null 2>&1; chk "$(sub)" C "no-watermark-undo-one"
+# ...and one whose position was trimmed out of the reflog replays what survives
+nr; GIT_COMMITTER_DATE="1700000000 +0000" cm A a; git undo -s >/dev/null 2>&1
+printf x > f; git commit -qa --amend -m A2; cm B b; cm C c
+sed -i 1d .git/logs/refs/heads/main
+git undo >/dev/null 2>&1; chk "$(sub)" B "trimmed-reflog-undo-one"
 }
 
 sec_C(){
@@ -155,6 +184,21 @@ git back all >/dev/null 2>&1
 chkhas "git back" "git undo" "back-deadend-points-to-undo"
 git forward all >/dev/null 2>&1
 chkhas "git forward" "git redo" "forward-deadend-points-to-redo"
+# a DETACHED nav entry survives a save+reload: its empty ref field must not collapse and
+# shift the timestamp into ref (which made `git back` create a branch named after it)
+nr; cm A a; cm B ab; asha=$(git rev-parse HEAD~1)
+git checkout -q HEAD~1; git switch -q main
+git back -s >/dev/null 2>&1                          # persist the detached entry
+git back >/dev/null 2>&1                             # ...then reload it from disk
+chk "$(git rev-parse HEAD)|$(git branch --show-current)" "$asha|" "back-to-detached-after-reload"
+chk "$(git for-each-ref --format=x refs/heads | wc -l | tr -d ' ')" 1 "back-detached-creates-no-branch"
+git forward >/dev/null 2>&1; chk "$(git branch --show-current)" main "forward-from-detached"
+# our checkouts keep git's "checkout: moving from A to B" reflog text, so `git switch -`
+# (@{-1}) still means "where I just was" after git back / git forward
+nr; cm A a; git switch -qc feat >/dev/null 2>&1; git switch -q main; git switch -q feat
+git back >/dev/null 2>&1;    git switch -q - 2>/dev/null; chk "$(git branch --show-current)" feat "switch-dash-after-back"
+git back >/dev/null 2>&1;    git forward >/dev/null 2>&1   # back to main, forward to feat
+git switch -q - 2>/dev/null; chk "$(git branch --show-current)" main "switch-dash-after-forward"
 # nav scope removed from undo/redo
 chkrc "git undo -n" 2 "undo-n-rejected"
 chkrc "git redo -n" 2 "redo-n-rejected"
@@ -196,8 +240,8 @@ git take 1 >/dev/null 2>&1
 chk "$(cat f)" "abc" "take1-brings-C-content"
 chk "$(sub)" B "take-does-not-move-HEAD"
 chk "$(git status --porcelain f)" " M f" "take-lands-unstaged"
-# re-taking a MODIFY commit refuses (tracked tree is now dirty) - correct behavior
-chkrc "git take 1" 1 "take-retake-modify-refuses"
+# re-taking on the now-dirty tree PARKS the dirty work and re-applies (no longer refuses)
+chkrc "git take 1" 0 "take-on-dirty-parks-and-succeeds"
 # discard, then bare take = latest above
 git checkout -q -- f 2>/dev/null; git restore -q f 2>/dev/null
 chk "$(cat f)" "ab" "take-cleaned"
@@ -212,9 +256,13 @@ chkhas "git take 9" "Only" "take-toomany-msg"
 # nothing above
 nr; cm A a; cm B ab
 chkrc "git take 1" 1 "take-nothing-above-rc"
-# clean-tree requirement
-nr; cm A a; cm B ab; cm C abc; git undo -e >/dev/null 2>&1; printf 'dirty' > f
-chkrc "git take 1" 1 "take-requires-clean-rc"
+# dirty-tree take PARKS the dirty work, lands the taken tree, and 'git undo -w' recovers it
+nr; cm A a; cm B ab; cm C abc; git undo -e >/dev/null 2>&1   # at B (tree ab); C (abc) above
+printf 'WIP' > f                                             # dirty D = "WIP"
+chkhas "git take 1" "Set aside" "take-dirty-parks-note"      # announces the park (also does the take)
+chk "$(cat f)" "abc" "take-dirty-lands-taken"                # T = C's tree
+git undo -w >/dev/null 2>&1; chk "$(cat f)" "WIP" "take-dirty-undo-w-recovers-D"
+git redo -w >/dev/null 2>&1; chk "$(cat f)" "abc" "take-dirty-redo-w-restores-T"
 # idempotent re-take of an ADD-only commit reports "Already taken" (lands untracked,
 # so the tracked-only clean check passes and the second take is a detected no-op)
 nr; cm A a; cm B ab; printf 'newf' > g.txt; git add g.txt; git commit -qm C

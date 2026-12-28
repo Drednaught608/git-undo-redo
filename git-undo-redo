@@ -113,16 +113,6 @@ _ou_require_repo() {
     return 1
 }
 
-# Refuse to clobber uncommitted work. Only tracked changes (staged/unstaged)
-# are at risk; `git reset --hard`/`checkout` leave untracked files alone.
-_ou_require_clean() {
-    if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
-        echo "${C_ERR}❌ Error: You have uncommitted changes to tracked files.${C_RESET}"
-        echo "   Commit or stash them first (undo/redo move HEAD)."
-        return 1
-    fi
-}
-
 _ou_head()    { printf '%s' "$_OU_HEAD"; }   # cached by _ou_require_repo (read before any HEAD move)
 _ou_short()   { git log --oneline -1 "${1:-HEAD}" 2>/dev/null; }
 _ou_headref() { git symbolic-ref -q HEAD 2>/dev/null || printf ''; }
@@ -252,6 +242,21 @@ _ou_classify() {
     esac
 }
 
+# Run one of OUR checkouts, labeled the way git itself labels one ("checkout: moving
+# from A to B") plus a trailing "(<action>)" tag. git's own readers - `git switch -`
+# (@{-1}) and `git status`'s "HEAD detached at" - parse that prefix, so a bare
+# GIT_REFLOG_ACTION label (just "git-undo") silently broke them. The tag is how the
+# seeds tell our hop from the user's (branch names can't contain a space, so it can't
+# collide with a real target). $1=action $2=target as named in the message; the rest
+# are `git checkout` args. One rev-parse fork: HEAD is read fresh, since a global walk
+# checks out several times per command.
+_ou_checkout() {
+    local action="$1" to="$2" from h='' b=''; shift 2
+    { read -r h; read -r b; } < <(git rev-parse HEAD --abbrev-ref HEAD 2>/dev/null)
+    if [ -n "$b" ] && [ "$b" != HEAD ]; then from="$b"; else from="$h"; fi
+    GIT_REFLOG_ACTION="checkout: moving from $from to $to ($action)" git checkout --quiet "$@" 2>/dev/null
+}
+
 # Is a kind an "edit" (content-creating) op? Used by the per-branch log to know
 # which entries are edits (e.g. when reconstructing prime anchors at seed).
 _ou_is_edit() {
@@ -297,13 +302,24 @@ NV_SHA=(); NV_KIND=(); NV_REF=(); NV_TS=(); NCUR=0
 _ou_nav_dir()  { printf '%s/nav' "${_OU_SDIR:-$(_ou_state_dir)}"; }
 
 _ou_nav_load() {
-    local d sha kind ref ts
+    local d line sha kind ref ts
     d="$_OU_SDIR/nav"; [ -f "$d/timeline" ] && [ -f "$d/cursor" ] || return 1
     NV_SHA=(); NV_KIND=(); NV_REF=(); NV_TS=()
     # Lines are <sha>\t<kind>\t<ref>\t<ts>. ts (the reflog event time, for the
     # durable global merge) is the 4th field; legacy 3-field lines leave it empty.
-    while IFS=$'\t' read -r sha kind ref ts; do
-        [ -n "$sha" ] || continue
+    # Split by hand, NOT `IFS=$'\t' read a b c d`: tab is IFS whitespace, so read
+    # collapses the empty ref of a DETACHED entry and shifts ts into ref - `git back`
+    # then "restored" a branch named after the timestamp.
+    while IFS= read -r line; do
+        sha=${line%%$'\t'*}; [ -n "$sha" ] || continue
+        kind='' ref='' ts=''
+        if [ "$line" != "$sha" ]; then
+            line=${line#*$'\t'}; kind=${line%%$'\t'*}
+            if [ "$line" != "$kind" ]; then
+                line=${line#*$'\t'}; ref=${line%%$'\t'*}
+                [ "$line" != "$ref" ] && ts=${line#*$'\t'}
+            fi
+        fi
         NV_SHA+=("$sha"); NV_KIND+=("${kind:-checkout}"); NV_REF+=("${ref:-}"); NV_TS+=("${ts:-}")
     done < "$d/timeline"
     NCUR=0; read -r NCUR < "$d/cursor" 2>/dev/null   # read from a file does not fork
@@ -325,9 +341,9 @@ _ou_nav_restore() {
     local sha="$1" ref="$2" action="${3:-git-undo}"
     if [ -n "$ref" ]; then
         git show-ref --verify --quiet "refs/heads/$ref" || git update-ref "refs/heads/$ref" "$sha" 2>/dev/null
-        GIT_REFLOG_ACTION="$action" git checkout --quiet "$ref" 2>/dev/null
+        _ou_checkout "$action" "$ref" "$ref"
     else
-        GIT_REFLOG_ACTION="$action" git checkout --quiet --detach "$sha" 2>/dev/null
+        _ou_checkout "$action" "$sha" --detach "$sha"
     fi
 }
 
@@ -351,7 +367,7 @@ _ou_nav_seed() {
     while IFS=$'\t' read -r sha gd subj; do
         [ -n "$sha" ] || continue
         case "$subj" in
-            git-undo*|git-redo*|git-recover*) continue ;;   # our hops: stripped
+            git-undo*|git-redo*|git-recover*|*" (git-undo)"|*" (git-redo)"|*" (git-recover)") continue ;;   # our hops (legacy bare + tagged checkout): stripped
             "checkout: moving from "*) ;;
             *) continue ;;                                       # not navigation
         esac
@@ -419,7 +435,7 @@ _ou_nav_sync() {
         while IFS=$'\t' read -r sha gd subj; do
             i=$(( i + 1 )); [ "$i" -gt "$delta" ] && break
             case "$subj" in
-                git-undo*|git-redo*|git-recover*) continue ;;
+                git-undo*|git-redo*|git-recover*|*" (git-undo)"|*" (git-redo)"|*" (git-recover)") continue ;;
                 "checkout: moving from "*) ;;
                 *) continue ;;
             esac
@@ -734,7 +750,7 @@ _ou_global_derive() {
         local want top=''; read -r top < <(git reflog --format='%gs' 2>/dev/null)
         case "$top" in
             git-undo:*|git-redo:*|git-recover:*) want=edit ;;
-            git-undo|git-redo|git-recover)       want=checkout ;;
+            git-undo|git-redo|git-recover|*" (git-undo)"|*" (git-redo)"|*" (git-recover)") want=checkout ;;   # bare = legacy label
             *)                                    want= ;;
         esac
         GCUR=-1
@@ -764,10 +780,10 @@ _ou_global_restore() {
     local sha="$1" ref="$2" action="${3:-git-undo}"
     if [ -n "$ref" ]; then
         git show-ref --verify --quiet "refs/heads/$ref" || git update-ref "refs/heads/$ref" "$sha" 2>/dev/null
-        [ "$(_ou_branch)" = "$ref" ] || GIT_REFLOG_ACTION="$action" git checkout --quiet "$ref" 2>/dev/null
+        [ "$(_ou_branch)" = "$ref" ] || _ou_checkout "$action" "$ref" "$ref"
         GIT_REFLOG_ACTION="$action" git reset --hard "$sha" >/dev/null 2>&1
     else
-        GIT_REFLOG_ACTION="$action" git checkout --quiet --detach "$sha" 2>/dev/null
+        _ou_checkout "$action" "$sha" --detach "$sha"
     fi
 }
 
@@ -947,6 +963,9 @@ _ou_local_seed() {
         case "$subj" in
             "checkout: moving from "*)
                 rest=${subj#checkout: moving from }
+                # Our own switch (git back / a global step) carries a " (git-undo)" tag:
+                # drop it, but still track the branch change it made.
+                case "$rest" in *" (git-undo)"|*" (git-redo)"|*" (git-recover)") rest=${rest% (*} ;; esac
                 from=${rest% to *}; to=${rest##* to }
                 entry_branch=$(_ou_branchname "$to"); curbranch=$(_ou_branchname "$from")
                 [ "$entry_branch" = "$branch" ] && { base="$sha"; basets="${gd//[!0-9]/}"; }   # tip + entry time
@@ -1026,11 +1045,77 @@ _ou_local_seed() {
         [ "${LT_SHA[ti]}" = "$tn" ] && { LCUR=$ti; break; }
     done
     _ou_local_save "$d"
+    _ou_branch_reflog "$branch"; _ou_local_mark "$d"
 }
 
-# Reconcile a branch's edit log with its current tip: sample the tip, stitch in any
-# new commits (rev-list), prime if we acted after undoing. $3 = a pre-fetched tip sha
-# (the global derive batches every branch's tip in one call); omit it and we look it up.
+# Read a branch's own reflog (newest first) into RL_SHA/RL_TS/RL_GS in one git call. The
+# full ref name plus `--` keeps a file or tag named like the branch from being ambiguous,
+# and the time is taken from inside `@{...}` so digits in the branch name can't leak in.
+RL_SHA=(); RL_TS=(); RL_GS=()
+_ou_branch_reflog() {
+    local sha gd gs
+    RL_SHA=(); RL_TS=(); RL_GS=()
+    while IFS=$'\t' read -r sha gd gs; do
+        [ -n "$sha" ] || continue
+        gd="${gd##*@\{}"
+        RL_SHA+=("$sha"); RL_TS+=("${gd//[!0-9]/}"); RL_GS+=("$gs")
+    done < <(git reflog show --date=unix --format='%H%x09%gd%x09%gs' "refs/heads/$1" -- 2>/dev/null)
+}
+
+# Remember how far into the branch reflog this log has read: the entry count, plus the
+# newest entry's sha to detect a count that expiry (or a delete+recreate) has shifted.
+_ou_local_mark() { printf '%s\n%s\n' "${#RL_SHA[@]}" "${RL_SHA[0]:-}" > "$1/seen"; }
+
+# Replay the branch-reflog entries this log hasn't read yet, oldest first, so every move
+# made since the last command is its own step. Looking only at where the tip ENDED UP can't
+# do that: an amend, merge or reset in between turned everything since into one giant step,
+# and a `reset --hard` back to the last-synced commit was invisible.
+_ou_local_replay() {
+    local d="$1" seen="" seensha="" delta i j sha gs hop="" newest=0 new=()
+    [ -r "$d/seen" ] && { read -r seen; read -r seensha; } < "$d/seen"
+    delta=$(( ${#RL_SHA[@]} - ${seen:-0} ))
+    if [ -z "$seen" ] || [ "$delta" -lt 0 ] || { [ "$seen" -gt 0 ] && [ "${RL_SHA[$delta]:-}" != "$seensha" ]; }; then
+        # No usable watermark (a log from before it existed, or the reflog was trimmed):
+        # everything newer than the state our cursor is on is unread. If that state itself was
+        # trimmed away, go by time: whatever happened after our newest recorded entry.
+        for (( delta=0; delta<${#RL_SHA[@]}; delta++ )); do
+            [ "${RL_SHA[delta]}" = "${LT_SHA[$LCUR]}" ] && break
+        done
+        if [ "$delta" -eq "${#RL_SHA[@]}" ]; then
+            for i in "${LT_TS[@]}"; do [ "${i:-0}" -gt "$newest" ] && newest=$i; done
+            for (( delta=0; delta<${#RL_SHA[@]}; delta++ )); do
+                [ "${RL_TS[delta]:-0}" -gt "$newest" ] || break
+            done
+        fi
+    fi
+    for (( i=delta-1; i>=-1; i-- )); do
+        if [ "$i" -ge 0 ]; then
+            sha="${RL_SHA[i]}"; gs="${RL_GS[i]}"
+            case "$gs" in git-undo*|git-redo*|git-recover*) hop="$sha"; continue ;; esac
+        fi
+        # OUR hops only move the cursor, and only the last of a run matters. Leave it alone
+        # when it is already on that state: a sha can recur in the log, and the stored index
+        # is the one that knows which occurrence we are on.
+        if [ -n "$hop" ] && [ "$hop" != "${LT_SHA[$LCUR]}" ]; then
+            for (( j=${#LT_SHA[@]}-1; j>=0; j-- )); do [ "${LT_SHA[j]}" = "$hop" ] && { LCUR=$j; break; }; done
+        fi
+        hop=""
+        [ "$i" -ge 0 ] || break
+        [ "$sha" = "${LT_SHA[$LCUR]}" ] && continue      # didn't move the tip
+        if [ "$LCUR" -lt $(( ${#LT_SHA[@]} - 1 )) ]; then
+            LT_SHA+=("${LT_SHA[$LCUR]}"); LT_KIND+=("prime"); LT_TS+=("")   # acted after undoing
+        fi
+        LT_SHA+=("$sha"); LT_KIND+=("$(_ou_classify "${gs:-other}")"); LT_TS+=("${RL_TS[i]}")
+        LCUR=$(( ${#LT_SHA[@]} - 1 )); new+=("$sha")
+    done
+    _ou_keep_all ${new[@]+"${new[@]}"}
+}
+
+# Reconcile a branch's edit log with its current tip: replay what the branch reflog says
+# happened since we last looked, prime if we acted after undoing. If the reflog can't reach
+# back to our position (expired, disabled, branch recreated), fall back to sampling the tip
+# and stitching new commits via rev-list. $3 = a pre-fetched tip sha (the global derive
+# batches every branch's tip in one call); omit it and we look it up.
 _ou_local_sync() {
     local d="$1" branch="$2" tip="${3:-}" parked last sha kind j
     [ -n "$tip" ] || tip=$(git rev-parse --verify "refs/heads/$branch" 2>/dev/null) || return 1
@@ -1038,9 +1123,16 @@ _ou_local_sync() {
         _ou_local_seed "$d" "$branch" || return 1
         return 0
     fi
+    # Another branch sitting where we left it: skip its reflog read (the global derive syncs
+    # every branch). Its watermark stays put, so a net-zero move is still caught once we're on it.
+    [ "$tip" = "${LT_SHA[$LCUR]}" ] && [ "$branch" != "${_OU_BRANCH:-}" ] && return 0
+    _ou_branch_reflog "$branch"
+    _ou_local_replay "$d"
+    _ou_local_mark "$d"
     parked="${LT_SHA[$LCUR]}"
-    [ "$tip" = "$parked" ] && return 0
+    [ "$tip" = "$parked" ] && { _ou_local_save "$d"; return 0; }
 
+    # Fallback: the reflog didn't account for the tip.
     # The tip moved off our cursor. Decide: did WE move it (a navigation we should just
     # follow), or did the USER (an edit we must record)? Only OUR own labeled hops - a
     # global undo/redo - or a tip-move with no surviving branch reflog entry (the durable
@@ -1050,11 +1142,11 @@ _ou_local_sync() {
     # append below), so `git undo` reverses it - recovering the discarded commits, the
     # headline feature. (Matching on the reflog label, not just "is the tip in the log,"
     # is what tells a user's reset apart from our own hop.)
-    case "$(git reflog show "$branch" -1 --format='%gs' 2>/dev/null)" in
+    case "${RL_GS[0]:-}" in
         git-undo*|git-redo*|git-recover*|'')
             for (( j=${#LT_SHA[@]}-1; j>=0; j-- )); do
                 [ "${LT_SHA[j]}" = "$tip" ] || continue
-                LCUR=$j; printf '%s\n' "$LCUR" > "$d/cursor"; return 0
+                LCUR=$j; _ou_local_save "$d"; return 0
             done
             ;;
     esac
@@ -1065,8 +1157,7 @@ _ou_local_sync() {
     # if it is a state we have, anchor there so we record the move from where the branch
     # actually was - otherwise a reset recorded from a stale spot injects a spurious prime
     # and `git undo` lands one step short of the work it should recover.
-    local prevtip
-    prevtip=$(git reflog show "$branch" --format='%H' --skip=1 -1 2>/dev/null)
+    local prevtip="${RL_SHA[1]:-}"
     if [ -n "$prevtip" ] && [ "$prevtip" != "$parked" ]; then
         for (( j=${#LT_SHA[@]}-1; j>=0; j-- )); do
             [ "${LT_SHA[j]}" = "$prevtip" ] && { LCUR=$j; parked="$prevtip"; break; }
@@ -1103,9 +1194,9 @@ _ou_local_sync() {
     # Event time of this branch's latest tip-move: the durable order key for an entry
     # that lands on a PRE-EXISTING commit (a ff-merge / reset), whose %ct would be the
     # commit's old authoring time. Freshly authored commits below keep their own %ct.
-    local tipts; tipts=$(git reflog show "$branch" --date=unix --format='%gd' -1 2>/dev/null); tipts="${tipts//[!0-9]/}"
+    local tipts="${RL_TS[0]:-}"
     [ -n "$tipts" ] || tipts=$(git show -s --format=%ct "$tip" 2>/dev/null)
-    kind=$(_ou_classify "$(git reflog show "$branch" -1 --format='%gs' 2>/dev/null)")
+    kind=$(_ou_classify "${RL_GS[0]:-}")
     if git merge-base --is-ancestor "$parked" "$tip" 2>/dev/null; then
         if [ "$kind" = "commit" ] || [ -z "$kind" ]; then
             while IFS= read -r sha; do
@@ -1219,14 +1310,13 @@ _ou_redo_local() {
 # `git take N` reaches the commit N entries above (every entry counted, so `take 1` is the
 # closest). $1 = count ("" = nearest real edit, "all" = latest, N = Nth above), $2 = mode.
 _ou_take() {
-    local count="$1" mode="${2:-unstaged}" branch d last avail target above
+    local count="$1" mode="${2:-unstaged}" branch d last avail target above parked_base=""
     branch="$(_ou_branch)"
     if [ -z "$branch" ]; then
         echo "${C_ERR}❌ git take needs a branch, but HEAD is detached.${C_RESET}"
         echo "   It takes a commit from this branch's edit log; check out a branch first."
         return 1
     fi
-    _ou_require_clean || return 1
     d=$(_ou_local_dir)            || return 1
     _ou_local_sync "$d" "$branch" || return 1
     last=$(( ${#LT_SHA[@]} - 1 ))
@@ -1272,6 +1362,16 @@ _ou_take() {
         target=$(( LCUR + count ))
     fi
     above="${LT_SHA[$target]}"
+    # Dirty-aware take. Only NOW that the target is validated (so a refused take never disturbs
+    # the tree): if the worktree holds tracked-dirty work, PARK it into this commit's worktree
+    # line - recoverable with 'git undo -w' - reset clean, then land the taken tree as a new
+    # version on top. A clean tree takes exactly as before (no worktree-line entry); the guard
+    # keeps the clean path from recording a 'clean' sentinel here. `_ou_wip_before` sets
+    # `_OU_PARKED` (the file count) for the note below.
+    if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+        _ou_wip_before || return 1                        # snapshot D, gc-protect, reset clean
+        _ou_wip_setid parked_base "$_OU_BRANCH" "$_OU_HEAD"   # remember the bucket to stamp T onto
+    fi
     # Detect a re-take that changes nothing. A taken commit that only ADDS files lands
     # them untracked, which the tracked-only clean check ignores - so a second 'git take'
     # re-applies the same tree silently. Compare full status (untracked included) across
@@ -1283,8 +1383,15 @@ _ou_take() {
         return 1
     fi
     _post=$(git status --porcelain --untracked-files=all 2>/dev/null)
+    # If dirty work was parked, record the just-taken tree as the NEWEST version in the line, so
+    # 'git undo -w' walks back to what you set aside (and 'git redo -w' returns the taken state).
+    if [ -n "$parked_base" ]; then
+        local tsnap; tsnap=$(git stash create "git-undo-redo: take" 2>/dev/null)
+        [ -n "$tsnap" ] && _ou_wip_park "$parked_base" "$tsnap"
+    fi
     if [ "$_pre" = "$_post" ]; then
         echo "${C_DIM}↥ Already taken from $(_ou_short "$above") - your working tree already matches it; nothing to do.${C_RESET}"
+        _ou_parked_note "git undo -w"
         return 0   # the changes are present (idempotent), so this is success, not a failure
     fi
     if [ "$mode" = staged ]; then
@@ -1292,6 +1399,7 @@ _ou_take() {
     else
         echo "${C_OK}↥ Took the changes from $(_ou_short "$above")${C_RESET} - in your working tree (unstaged), edit and commit."
     fi
+    _ou_parked_note "git undo -w"
 }
 
 # ---- help text ------------------------------------------------------
@@ -1463,7 +1571,8 @@ The "I committed too early" tool: 'git undo' to step back, then 'git take' to pu
 changes into your working tree to edit and re-commit. Bare take grabs the nearest edit just
 above you (the one you stepped past, skipping resets); 'git take all' grabs your latest work;
 'git take N' grabs the commit N above you ('take 1' = closest). Lands UNSTAGED by default
-(or set 'git config undoredo.take'). Needs a clean working tree and a branch.
+(or set 'git config undoredo.take'). A dirty worktree is parked first (the taken changes
+land on top; recover what you set aside with 'git undo -w'). Needs a branch.
 
   N | all         The commit N above current ('take 1' = closest), or 'all' for your latest
                   edit; bare take grabs the nearest real edit just above you (skips resets).

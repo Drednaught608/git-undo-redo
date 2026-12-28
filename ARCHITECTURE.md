@@ -101,10 +101,12 @@ undoredo.scope` (edit|global; default edit) changes it.
 - **Catch-up, not hooks.** No daemon. The navigation log re-reads new checkouts from
   the reflog each command - a count watermark (`nav/seen`) tracks how far it has
   consumed, so even a net-zero switch-away-and-back is caught (switches have no
-  rev-list path; the reflog is their only record). An edit log samples its branch tip
-  and stitches in new commits via `rev-list`.
+  rev-list path; the reflog is their only record). An edit log does the same against its
+  branch's reflog (`local/<branch>/seen`), so each move since the last command is its own
+  step; only when that reflog can't account for the tip does it sample the tip and stitch
+  in new commits via `rev-list`.
 - **Boundaries.** Off-branch tip-moves (`git branch -f`, a fetch) never move HEAD, so
-  they're outside the model at cold seed - the live tip-sampling catches them going
+  they're outside the model at cold seed - the live branch-reflog replay catches them going
   forward. A commit on a detached HEAD belongs to no branch's edit log (the
   detached-commit seam). Both stay safe in git's reflog. These are the *only* gaps,
   and they fall out cleanly from "everything derives from the HEAD reflog."
@@ -176,9 +178,11 @@ that undo/redo inherently produce (and which we strip back out on seed).
   sets the start tip to our CURRENT tip, which is in our edits - adding it as a floor below
   them would inject a spurious, out-of-order `base` and break edit undo (oscillation). A
   true branch point is a parent commit we never committed here, so it isn't in the log.
-  Sync samples the branch tip and stitches new commits via `rev-list` (each stamped with
-  its committer time; a ff-merge/reset tip-entry gets the branch's reflog event time
-  instead, since it lands on an older commit whose own time would mis-order it). Cold-
+  Sync replays the branch-reflog entries it hasn't read yet (`_ou_local_replay`), each
+  stamped with its reflog event time; our own hops in that range only move the cursor.
+  If the reflog can't account for the tip, it falls back to sampling it: new commits are
+  stitched via `rev-list` (stamped with their committer time) and the rules below decide
+  whether to reposition or record. Cold-
   seed prime reconstruction runs off the same labeled hops as the nav seed. Sync also
   re-anchors, but ONLY for moves WE made: if the branch reflog top is one of our labeled
   hops (or is gone, leaving the durable global walk) and the tip is a state already in the
@@ -324,7 +328,7 @@ that undo/redo inherently produce (and which we strip back out on seed).
   edit (attributable by the surrounding `checkout:` messages) and is durable. So the edit
   log survives a delete+recreate, and a global walk that recreates a branch can still
   replay its edits. Two clean boundaries fall out and are accepted: off-branch tip-moves
-  (never in HEAD's reflog; live tip-sampling re-catches them) and the detached-commit
+  (never in HEAD's reflog; the live branch-reflog replay re-catches them) and the detached-commit
   seam (on no branch). We rejected merging the branch reflog back in for those rare cases
   - the conditional/merge complexity wasn't worth it.
 - **Navigation is read from the reflog with a count watermark, not sampled.** Position
@@ -332,8 +336,11 @@ that undo/redo inherently produce (and which we strip back out on seed).
   commits), so the reflog is their only record. Sync re-reads the new checkouts; the
   watermark is a count of total reflog entries consumed (`nav/seen`), because identical
   repeated switch sequences are indistinguishable by content. Our own nav moves are
-  labeled via `GIT_REFLOG_ACTION` on the `checkout` (verified: it relabels the reflog
-  subject), so the seed strips them and `git reflog` stays clean.
+  labeled via `GIT_REFLOG_ACTION` on the `checkout` (verified: it replaces the whole
+  reflog subject), so the seed strips them. The label is git's own text plus a tag -
+  `checkout: moving from A to B (git-undo)` (`_ou_checkout`) - NOT a bare `git-undo`:
+  `git switch -` (`@{-1}`) and `git status`'s "HEAD detached at" parse that prefix, so a
+  bare label broke them. Branch names can't contain a space, so the tag can't collide.
 - **Atomic restore per domain - no walk.** An edit restores by one `git reset --hard`
   of the current branch; a navigation by one `git checkout` to its position (recreating
   a deleted branch, detaching only for a recorded detached position). `undo N` is a
@@ -359,11 +366,14 @@ that undo/redo inherently produce (and which we strip back out on seed).
 - **No hook; each log catches up from the reflog.** No daemon, no
   `reference-transaction` hook (considered, declined for complexity). Nav re-reads new
   checkouts each command against its count watermark - so the net-zero switch-away-and-
-  back that the old *sampled* global missed is now caught. Edit sync samples the branch
-  tip and stitches new commits via `rev-list` (commits have an ancestry path, so they're
-  reconstructable without re-reading the reflog); a forward gap that's a single
-  non-commit op (ff-merge / rebase to a descendant) is recorded as that one op, not
-  mislabeled `commit`, by classifying the reflog top. The detached-commit seam and
+  back that the old *sampled* global missed is now caught. Edit sync works the same way
+  against the branch reflog. It used to sample the tip and rebuild the gap from ancestry,
+  which only works for a plain run of commits: one amend, merge or reset in the gap
+  collapsed everything since the last command into a single step (one `git undo` went back
+  39 commits), and a `reset --hard` to the last-synced commit went unseen. The watermark
+  (`local/<branch>/seen`) stores the entry count AND the newest entry's sha, so a count
+  shifted by expiry or a branch recreate is detected; then sync replays from the cursor's
+  state, or by event time if that was trimmed. The detached-commit seam and
   off-branch tip-moves are the only between-run things still outside the model (both safe
   in git's reflog) - and they're inherent boundaries, not sampling gaps.
 - **`--reset` rebuilds, it doesn't wipe.** `git undo --reset` drops the tracked
